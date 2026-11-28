@@ -1,10 +1,11 @@
 //! The dialog: the model with tools and memory, and the guards that keep what is said true to what was done.
 //!
 //! Working memory: the last exchanges in the prompt — between KEEP_MIN and KEEP_MAX, cut in blocks so that the prompt
-//! prefix a model has cached survives most requests — each user line stamped with its time. Loaded from memory.db
-//! at start: a restart forgets nothing. Older exchanges: the recall tool. Notes about the user (notes.rs): in the
-//! system prompt. The current time is the stamp of the last line, not in the system prompt: there it would change
-//! every minute and make a model at home read the whole history again.
+//! prefix a model has cached survives most requests — each user line stamped with its time, with what the model saw
+//! then (`kept`): what its tools found, whole (up to FOUND_MAX), and what the stamp said of the home's devices. Loaded
+//! from memory.db at start: a restart forgets nothing. Older exchanges: the recall tool. Notes about the user
+//! (notes.rs): in the system prompt. The current time is the stamp of the last line, not in the system prompt: there
+//! it would change every minute and make a model at home read the whole history again.
 //!
 //! The guards:
 //! - CLAIM: the first sentence says a command is done («Включаю …», «Пауза.») and no tool was called — held back, and
@@ -40,6 +41,16 @@ const KEEP_MIN: usize = 40;
 const KEEP_MAX: usize = 60;
 const LOAD: usize = 50;
 const FULL_FOR: f64 = 600.0; // s the last exchange keeps its tool calls and results in the prompt («дальше» needs the page)
+/// The tools whose result is found text: whole in the history, as the model read it.
+const FOUND: [&str; 3] = ["web_search", "read_page", "recall"];
+/// Found text in the history, in characters (about 1.9 a token on search results): past FOUND_MAX the oldest is
+/// omitted, down to FOUND_MIN at once — the cached prefix of the prompt changes then, not at every request.
+const FOUND_MAX: usize = 110_000;
+const FOUND_MIN: usize = 70_000;
+/// What stands in the history for found text over the budget (and for all of it, in exchanges kept before it was kept).
+const OMITTED: &str = "результат был, в истории опущен";
+/// A history line's word of the home's devices then (the request's own stamp said «умный дом сейчас: …»).
+const HOME_THEN: &str = "умный дом тогда:";
 const CLOUD_WAIT: Duration = Duration::from_secs(10); // without a byte from a model in the internet (the first comes in about a second)
 const LOCAL_WAIT: Duration = Duration::from_secs(120);
 const CLAIM_GUARD: bool = true;
@@ -139,16 +150,18 @@ pub fn tool_args(raw: &str) -> Map<String, Value> {
     out
 }
 
-/// A tool result as the history keeps it: an action with its outcome; found text (search, pages, recall) left out.
+/// A tool result as the history keeps it: what the model saw. Found text whole — it is asked about later, and a number
+/// an answer took from it, with the text gone from sight, is taken by a model for its own invention and «corrected»
+/// (benched on Haiku: 8 of 8 so); a device's state as names and values of that moment (`then`: the state now is the
+/// request's stamp or home_device, the prompt says so); of an action, its outcome.
 /// The calls themselves must stay: 50 lines of «Включаю …» with no call in the history teach a model to say
 /// «Включаю» without calling play_music.
-pub fn brief(name: &str, res: &Value) -> Value {
-    if ["web_search", "read_page", "recall"].contains(&name) {
-        return json!({"ok": true, "note": "результат был, в истории опущен"});
+pub fn kept(name: &str, res: &Value) -> Value {
+    if FOUND.contains(&name) {
+        return res.clone();
     }
-    // a device's state then is not its state now: kept, it is read as one
     if name == "home_device" && res.get("devices").is_some() && res["ok"] != json!(false) {
-        return json!({"ok": true, "note": "состояние было на тот момент, в истории опущено"});
+        return json!({"ok": true, "then": crate::house::state_line(res)});
     }
     let Value::Object(o) = res else { return json!({"ok": true}) };
     let mut out = Map::new();
@@ -188,8 +201,26 @@ struct Turn {
     t: f64,
     user: String,
     answer: String,
-    tools: Value,             // [{tool, args, res}] as memory keeps them
+    tools: Value,             // [{tool, args, res}] as memory keeps them, and {home} (`home_then`)
     msgs: Option<Vec<Value>>, // the exchange's full messages with tools (None: loaded from memory)
+}
+
+impl Turn {
+    /// What the request's stamp said of the home's devices: an entry of its tools with no tool (a build before it
+    /// passes such an entry by).
+    fn home_then(&self) -> Option<&str> {
+        self.tools.as_array()?.iter().find_map(|x| x["home"].as_str())
+    }
+
+    /// Characters of found text it keeps.
+    fn found(&self) -> usize {
+        let found = self.tools.as_array().into_iter().flatten().filter(|x| is_found(&x["tool"]));
+        found.map(|x| x["res"].to_string().chars().count()).sum()
+    }
+}
+
+fn is_found(tool: &Value) -> bool {
+    tool.as_str().is_some_and(|n| FOUND.contains(&n))
 }
 
 pub type Done = (String, Value, Value); // a tool call made: name, arguments, result
@@ -237,6 +268,8 @@ pub struct Brain {
     devices: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// the model at home: one call at a time (the warm-up, the notes, a request's round)
     slot: tokio::sync::Mutex<()>,
+    /// found text of the exchanges said before this is omitted from the prompt (FOUND_MAX)
+    found_from: Mutex<f64>,
 }
 
 impl Brain {
@@ -259,6 +292,7 @@ impl Brain {
             last: Mutex::new(last),
             devices: Default::default(),
             slot: tokio::sync::Mutex::new(()),
+            found_from: Mutex::new(0.0),
         })
     }
 
@@ -360,6 +394,24 @@ impl Brain {
             .collect()
     }
 
+    /// From when the history keeps found text (`turns`: the history, in the order said): once there is more than
+    /// FOUND_MAX of it, the oldest goes until FOUND_MIN is left — at once, so that the prompt's prefix stays the same
+    /// for the requests after it.
+    fn found_from(&self, turns: &[Turn], now: f64) -> f64 {
+        let mut from = self.found_from.lock().unwrap();
+        let kept: Vec<(f64, usize)> = turns.iter().filter(|tr| tr.t >= *from).map(|tr| (tr.t, tr.found())).collect();
+        let mut left: usize = kept.iter().map(|x| x.1).sum();
+        if left > FOUND_MAX {
+            let mut i = 0;
+            while i < kept.len() && left > FOUND_MIN {
+                left -= kept[i].1;
+                i += 1;
+            }
+            *from = kept.get(i).map_or(now, |x| x.0);
+        }
+        *from
+    }
+
     /// The last exchange goes into the prompt whole (FULL_FOR) with what a web tool found in it.
     fn web_in_prompt(&self, now: f64) -> bool {
         let turns = self.turns.lock().unwrap();
@@ -380,6 +432,7 @@ impl Brain {
     pub async fn messages(&self, text: &str, now: f64, tools: &Tools, cloud: bool) -> (Vec<Value>, Option<String>) {
         let hist = {
             let turns = self.turns.lock().unwrap();
+            let found_from = self.found_from(&turns, now);
             let mut hist: Vec<Value> = vec![];
             let n = turns.len();
             for (k, tr) in turns.iter().enumerate() {
@@ -387,11 +440,16 @@ impl Brain {
                     hist.extend(msgs.iter().cloned());
                     continue;
                 }
-                hist.push(json!({"role": "user", "content": format!("[{}] {}", stamp(tr.t), tr.user)}));
+                let head = match tr.home_then() {
+                    Some(home) => format!("{}; {HOME_THEN} {home}", stamp(tr.t)),
+                    None => stamp(tr.t),
+                };
+                hist.push(json!({"role": "user", "content": format!("[{head}] {}", tr.user)}));
                 let used: Vec<&Value> =
                     tr.tools.as_array().into_iter().flatten().filter(|x| x.is_object() && truthy(&x["tool"])).collect();
                 if !used.is_empty() {
-                    // the calls stay in the history, with a short outcome (brief())
+                    // the calls stay in the history with what the model saw (kept()); found text past FOUND_MAX: a word
+                    let omitted = tr.t < found_from;
                     let ids: Vec<String> = (0..used.len()).map(|j| format!("h{}_{j}", tr.t as i64)).collect();
                     let calls: Vec<Value> = used
                         .iter()
@@ -403,7 +461,13 @@ impl Brain {
                         .collect();
                     hist.push(json!({"role": "assistant", "content": null, "tool_calls": calls}));
                     for (x, id) in used.iter().zip(&ids) {
-                        let res = if truthy(&x["res"]) { x["res"].to_string() } else { r#"{"ok":true}"#.into() };
+                        let res = if omitted && is_found(&x["tool"]) {
+                            json!({"ok": true, "note": OMITTED}).to_string()
+                        } else if truthy(&x["res"]) {
+                            x["res"].to_string()
+                        } else {
+                            r#"{"ok":true}"#.into()
+                        };
                         hist.push(json!({"role": "tool", "tool_call_id": id, "content": res}));
                     }
                 }
@@ -426,8 +490,15 @@ impl Brain {
         (msgs, live.into_iter().find(|x| x.starts_with(crate::house::STAMP)))
     }
 
-    fn keep(&self, t: f64, text: &str, answer: &str, msgs: Option<Vec<Value>>, calls: &[Done]) {
-        let tools: Value = calls.iter().map(|(n, a, r)| json!({"tool": n, "args": a, "res": brief(n, r)})).collect();
+    /// `home`: the line of the request's stamp that told of the home's devices (house::STAMP), if it had one.
+    fn keep(&self, t: f64, text: &str, answer: &str, msgs: Option<Vec<Value>>, calls: &[Done], home: Option<&str>) {
+        let mut tools: Vec<Value> =
+            calls.iter().map(|(n, a, r)| json!({"tool": n, "args": a, "res": kept(n, r)})).collect();
+        let said = home.and_then(|l| l.strip_prefix(crate::house::STAMP)).and_then(|j| serde_json::from_str(j).ok());
+        if let Some(home) = said.map(|s: Value| crate::house::state_line(&s)).filter(|s| !s.is_empty()) {
+            tools.push(json!({"home": home}));
+        }
+        let tools = Value::Array(tools);
         {
             let mut turns = self.turns.lock().unwrap();
             // in the order it was said: another device's request, begun later, may have finished first (the end is
@@ -449,7 +520,7 @@ impl Brain {
 
     /// An exchange handled without the model (a plain player command): into memory like any other, with its call.
     pub fn remember(&self, text: &str, answer: &str, calls: &[Done]) {
-        self.keep(now_s(), text, answer, None, calls);
+        self.keep(now_s(), text, answer, None, calls, None);
     }
 
     /// Lets a model at home read the current prompt (system, notes, memory) into its cache while nobody waits: after
@@ -676,7 +747,7 @@ impl Brain {
             // no words after the retries, nothing done: a failed request — the session says so, nothing is kept
             return Err(format!("{} gave no words", if model.is_empty() { "the model" } else { model.as_str() }));
         }
-        self.keep(now, text, &answer, Some(new), &calls_done);
+        self.keep(now, text, &answer, Some(new), &calls_done, home_now.as_deref());
         Ok(Answer { text: answer, calls: calls_done, model })
     }
 }
@@ -743,29 +814,105 @@ mod tests {
         let read = |answer: &str| numbers(answer).iter().all(|n| numbers(stamp).contains(n));
         assert!(read("Сейчас 89 градусов, цель — 100.") && !read("Около 3000 рублей."));
         assert_eq!(numbers("21,5 и 70.0"), ["21.5", "70"]);
-        // a device that was not found is not «a state that was»
+        // a device that was not found is not «a state that was»; one that was found is, by its names and values then
         let missed = json!({"ok": false, "error": "такого устройства нет", "devices": ["Чайник"]});
-        assert_eq!(brief("home_device", &missed), json!({"ok": false, "error": "такого устройства нет"}));
-        assert_eq!(
-            brief("home_device", &json!({"devices": []}))["note"],
-            "состояние было на тот момент, в истории опущено"
-        );
-        assert_eq!(brief("home_set", &json!({"ok": true, "value": 70})), json!({"ok": true, "value": 70}));
+        assert_eq!(kept("home_device", &missed), json!({"ok": false, "error": "такого устройства нет"}));
+        assert_eq!(kept("home_device", &kettle(66)), json!({"ok": true, "then": KETTLE_THEN.replace("{t}", "66")}));
+        assert_eq!(kept("home_set", &json!({"ok": true, "value": 70})), json!({"ok": true, "value": 70}));
     }
 
+    /// A kettle as the house tells of it (house::said), the water at `temp`.
+    fn kettle(temp: i64) -> Value {
+        json!({"devices": [{"device": "Чайник", "room": "Кухня", "online": true, "controls": [
+            {"control": "water_heater.kettle#power", "name": "Нагрев", "kind": "bool", "value": false},
+            {"control": "water_heater.kettle#target", "name": "Нагрев: целевая температура", "kind": "number",
+             "value": 90, "min": 30.0, "max": 100.0, "unit": "°C"},
+            {"control": "water_heater.kettle#mode", "name": "Нагрев: режим", "kind": "choice", "value": "Выключен",
+             "options": ["Выключен", "Кипячение"]},
+            {"control": "sensor.kettle#now", "name": "Температура", "kind": "reading", "value": temp, "unit": "°C"},
+            {"control": "light.kettle#brightness", "name": "Ночник: яркость", "kind": "number", "value": null}]}]})
+    }
+
+    /// `kettle` as the history keeps it ({t}: the water)
+    const KETTLE_THEN: &str = "Чайник (Кухня): Нагрев — выкл, Нагрев: целевая температура — 90 °C, Нагрев: режим — \
+                               Выключен, Температура — {t} °C";
+
     #[test]
-    fn brief_keeps_outcomes() {
+    fn kept_is_what_was_seen() {
+        let found = json!({"today": "суббота, 28 ноября 2026 года", "results": [
+            {"title": "Курс", "snippet": "82,27 рубля за доллар", "url": "https://example.org"}]});
+        assert_eq!(kept("web_search", &found), found, "found text whole");
+        assert_eq!(kept("read_page", &json!({"ok": true, "text": "Текст."}))["text"], "Текст.");
         assert_eq!(
-            brief("web_search", &json!({"results": []})),
-            json!({"ok": true, "note": "результат был, в истории опущен"})
-        );
-        assert_eq!(
-            brief("set_volume", &json!({"level": 4, "ok": true, "x": 1})).to_string(),
+            kept("set_volume", &json!({"level": 4, "ok": true, "x": 1})).to_string(),
             r#"{"ok":true,"level":4}"#,
-            "in this order"
+            "of an action, its outcome, in this order"
         );
-        assert_eq!(brief("calculate", &json!({"result": 84})), json!({"result": 84}));
-        assert_eq!(brief("date_calc", &json!({"today": "x"})), json!({"ok": true}));
+        assert_eq!(kept("calculate", &json!({"result": 84})), json!({"result": 84}));
+        assert_eq!(kept("date_calc", &json!({"today": "x"})), json!({"ok": true}));
+        let lamp = json!({"devices": [{"device": "Лампа", "online": false, "controls": [
+            {"name": "Свет", "value": true}, {"name": "Яркость", "value": 21.5, "unit": "%"},
+            {"name": "Цвет", "value": null}]}]});
+        assert_eq!(crate::house::state_line(&lamp), "Лампа (не в сети): Свет — вкл, Яркость — 21.5 %");
+    }
+
+    #[tokio::test]
+    async fn the_history_keeps_what_was_seen_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("server-brain-{}-{}", std::process::id(), rand::random::<u32>()));
+        let path = dir.join("m.db").to_string_lossy().to_string();
+        let t = 1_795_851_240.0; // суббота, 28 ноября 2026, 10:34
+        {
+            let brain = Brain::new(Some(Memory::open(&path).unwrap()), NO_PROMPT).unwrap();
+            let set = ("home_set".to_string(), json!({"control": "water_heater.kettle#target"}), json!({"ok": true}));
+            let stamp_line = format!("{} {}", crate::house::STAMP, kettle(66));
+            brain.keep(t, "Разогрей чайник", "Разогреваю, в нём 66 градусов.", None, &[set], Some(&stamp_line));
+            let found = json!({"results": [{"title": "Курс", "snippet": "82,27 рубля за доллар"}]});
+            let calls = [
+                ("web_search".to_string(), json!({"query": "курс доллара"}), found),
+                ("home_device".to_string(), json!({"name": "Чайник"}), kettle(64)),
+            ];
+            brain.keep(t + 60.0, "Какой курс доллара?", "82 рубля 27 копеек.", None, &calls, None);
+        }
+        // started again: the history from memory.db, an hour later
+        let brain = Brain::new(Some(Memory::open(&path).unwrap()), NO_PROMPT).unwrap();
+        let tools = Tools::new(crate::tools::Io::default(), None);
+        let (msgs, _) = brain.messages("Сколько времени?", t + 3600.0, &tools, true).await;
+        let said: Vec<&str> = msgs.iter().filter_map(|m| m["content"].as_str()).collect();
+        let then = KETTLE_THEN.replace("{t}", "66");
+        assert!(
+            said.contains(&format!("[сб, 28 ноября, 10:34; умный дом тогда: {then}] Разогрей чайник").as_str()),
+            "{said:#?}"
+        );
+        assert!(said.contains(&"[сб, 28 ноября, 10:35] Какой курс доллара?"), "a stamp with no home: none");
+        assert!(said.iter().any(|s| s.contains("82,27 рубля за доллар")), "the search whole: {said:#?}");
+        let device = json!({"ok": true, "then": KETTLE_THEN.replace("{t}", "64")}).to_string();
+        assert!(said.contains(&device.as_str()), "home_device's values then");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn found_text_past_the_budget_goes_at_once() {
+        let brain = Brain::new(None, NO_PROMPT).unwrap();
+        let tools = Tools::new(crate::tools::Io::default(), None);
+        // 9921 characters a page as the history keeps it: twelve are past FOUND_MAX, seven are under FOUND_MIN
+        let read = |i: usize| {
+            let page = ("read_page".to_string(), json!({"part": i}), json!({"ok": true, "text": "а".repeat(9900)}));
+            brain.keep(1000.0 + i as f64, "дальше", "Читаю.", None, &[page], None);
+        };
+        let omitted =
+            |msgs: &[Value]| msgs.iter().filter(|m| m["content"].as_str().unwrap_or("").contains(OMITTED)).count();
+        (0..12).for_each(read);
+        let (first, _) = brain.messages("ну", 5000.0, &tools, true).await;
+        assert_eq!(omitted(&first), 5, "the oldest, down to FOUND_MIN");
+        // one more: under FOUND_MAX — the same five, and the prompt begins as it did
+        read(12);
+        let (next, _) = brain.messages("ну", 5001.0, &tools, true).await;
+        assert_eq!(omitted(&next), 5);
+        assert_eq!(first[..first.len() - 1], next[..first.len() - 1]);
+        // past it again: five more at once
+        (13..17).for_each(read);
+        let (later, _) = brain.messages("ну", 5002.0, &tools, true).await;
+        assert_eq!(omitted(&later), 10);
     }
 
     // ---- who waits for whom, on a model at 127.0.0.1 (llm::fake): «slow» — a second, «fail» — the cloud breaks off,

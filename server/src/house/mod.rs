@@ -763,6 +763,38 @@ fn said(devices: &[&Device], room: &dyn Fn(&Device) -> Option<String>) -> Value 
     json!({"devices": told})
 }
 
+/// Devices as `said` tells of them, in one line of names and values: what the history keeps of their state at that
+/// moment. Without it the numbers an answer read off them («в чайнике 66 градусов») have nothing to show where they
+/// came from, and a model takes them for its own invention and «corrects» them later.
+pub fn state_line(said: &Value) -> String {
+    let value = |v: &Value| match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { "вкл" } else { "выкл" }.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
+            _ => n.to_string(),
+        }),
+        v => Some(v.to_string()),
+    };
+    let devices = said["devices"].as_array().into_iter().flatten().map(|d| {
+        let controls: Vec<String> = d["controls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let unit = c["unit"].as_str().map(|u| format!(" {u}")).unwrap_or_default();
+                Some(format!("{} — {}{unit}", c["name"].as_str().unwrap_or(""), value(&c["value"])?))
+            })
+            .collect();
+        let tags: Vec<&str> =
+            d["room"].as_str().into_iter().chain((d["online"] == json!(false)).then_some("не в сети")).collect();
+        let tags = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+        format!("{}{tags}: {}", d["device"].as_str().unwrap_or(""), controls.join(", "))
+    });
+    devices.collect::<Vec<_>>().join("; ")
+}
+
 /// Two words that are one, however it is declined: «люстру» and «Люстра», «гостиной» and «Гостиная» — but not «гости».
 fn like(a: &str, b: &str) -> bool {
     let (la, lb) = (a.chars().count(), b.chars().count());
