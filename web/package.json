@@ -13,19 +13,19 @@
   },
   "dependencies": {
     "@fontsource-variable/golos-text": "5.3.0",
-    "lucide-react": "1.71.0",
+    "lucide-react": "1.87.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "react-router": "8.5.1"
+    "react-router": "8.5.3"
   },
   "devDependencies": {
     "@eslint/js": "9.39.5",
-    "@vitejs/plugin-react": "6.3.0",
+    "@vitejs/plugin-react": "6.3.1",
     "eslint": "9.39.5",
     "eslint-plugin-react": "7.37.5",
     "eslint-plugin-react-hooks": "7.1.1",
-    "globals": "17.14.0",
-    "prettier": "3.9.10",
-    "vite": "8.3.7"
+    "globals": "17.15.0",
+    "prettier": "3.10.2",
+    "vite": "8.4.1"
   }
 }
